@@ -59,17 +59,189 @@ final class SoundManager {
     }
 }
 
-// MARK: - Claude API Client
-struct ClaudeClient {
-    let apiKey: String
-    let model: String = "claude-sonnet-4-5"
-    let workspaceId: String? = nil
+// MARK: - LLM Provider Abstraction
+enum LLMProviderKind: String, CaseIterable, Identifiable {
+    case groq
+    case cloudflareWorkersAI
+    case olala
 
-    private struct MessagePayload: Encodable {
+    var id: String { rawValue }
+}
+
+protocol ChatProvider {
+    func ask(_ prompt: String, systemPrompt: String) async throws -> String
+}
+
+private enum SpokenTextSanitizer {
+    static func clean(_ text: String) -> String {
+        var result = text
+        if let thinkRange = result.range(of: #"<think>[\s\S]*?</think>"#, options: .regularExpression) {
+            result.removeSubrange(thinkRange)
+        }
+        if let finalMarker = result.range(of: "final", options: .caseInsensitive) {
+            let tail = String(result[finalMarker.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                result = tail
+            }
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+// MARK: - Groq Client (OpenAI-Compatible)
+struct GroqClient: ChatProvider {
+    let apiKey: String
+    let model: String
+
+    init(
+        apiKey: String = ProcessInfo.processInfo.environment["GROQ_API_KEY"] ?? "",
+        model: String = ProcessInfo.processInfo.environment["GROQ_MODEL"] ?? "llama-3.3-70b-versatile"
+    ) {
+        self.apiKey = apiKey
+        self.model = model
+    }
+
+    private struct RequestPayload: Encodable {
         let model: String
+        let messages: [Message]
         let max_tokens: Int
-        let system: String?
+        let temperature: Double
+    }
+
+    private struct Message: Codable {
+        let role: String
+        let content: String
+    }
+
+    private struct ResponsePayload: Decodable {
+        struct Choice: Decodable {
+            let message: Message
+        }
+        let choices: [Choice]
+    }
+
+    func ask(_ prompt: String, systemPrompt: String) async throws -> String {
+        guard !apiKey.isEmpty, let url = URL(string: "https://api.groq.com/openai/v1/chat/completions") else {
+            throw URLError(.userAuthenticationRequired)
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+
+        let payload = RequestPayload(
+            model: model,
+            messages: [
+                Message(role: "system", content: systemPrompt),
+                Message(role: "user", content: prompt)
+            ],
+            max_tokens: 256,
+            temperature: 0.7
+        )
+        request.httpBody = try JSONEncoder().encode(payload)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+
+        let decoded = try JSONDecoder().decode(ResponsePayload.self, from: data)
+        let cleaned = SpokenTextSanitizer.clean(decoded.choices.first?.message.content ?? "")
+        return cleaned.isEmpty ? "The device/item was unavailable, or doesn’t exist." : cleaned
+    }
+}
+
+// MARK: - Cloudflare Workers AI Client
+struct CloudflareWorkersAIClient: ChatProvider {
+    let accountId: String
+    let apiToken: String
+    let model: String
+
+    init(
+        accountId: String = ProcessInfo.processInfo.environment["CLOUDFLARE_ACCOUNT_ID"] ?? "",
+        apiToken: String = ProcessInfo.processInfo.environment["CLOUDFLARE_API_TOKEN"] ?? "",
+        model: String = ProcessInfo.processInfo.environment["CLOUDFLARE_MODEL"] ?? "@cf/meta/llama-3.1-8b-instruct"
+    ) {
+        self.accountId = accountId
+        self.apiToken = apiToken
+        self.model = model
+    }
+
+    private struct RequestPayload: Encodable {
+        let messages: [Message]
+        let max_tokens: Int
+    }
+
+    private struct Message: Codable {
+        let role: String
+        let content: String
+    }
+
+    private struct ResponsePayload: Decodable {
+        struct Result: Decodable {
+            let response: String?
+        }
+        let result: Result?
+        let success: Bool?
+    }
+
+    func ask(_ prompt: String, systemPrompt: String) async throws -> String {
+        guard !accountId.isEmpty, !apiToken.isEmpty else {
+            throw URLError(.userAuthenticationRequired)
+        }
+
+        let encodedModel = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model
+        let urlString = "https://api.cloudflare.com/client/v4/accounts/\(accountId)/ai/run/\(encodedModel)"
+        guard let url = URL(string: urlString) else {
+            throw URLError(.badURL)
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(apiToken)", forHTTPHeaderField: "Authorization")
+
+        let payload = RequestPayload(
+            messages: [
+                Message(role: "system", content: systemPrompt),
+                Message(role: "user", content: prompt)
+            ],
+            max_tokens: 256
+        )
+        request.httpBody = try JSONEncoder().encode(payload)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+
+        let decoded = try JSONDecoder().decode(ResponsePayload.self, from: data)
+        if decoded.success == false {
+            throw URLError(.badServerResponse)
+        }
+
+        let cleaned = SpokenTextSanitizer.clean(decoded.result?.response ?? "")
+        return cleaned.isEmpty ? "The device/item was unavailable, or doesn’t exist." : cleaned
+    }
+}
+
+// MARK: - OVHcloud Olala Client (OpenAI-Compatible)
+struct OlalaClient: ChatProvider {
+    let apiKey: String
+    let baseURL: String = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"
+    let model: String = "Olala-v1.0-mini-7A1B"
+
+    init(apiKey: String = ProcessInfo.processInfo.environment["OVH_AI_ENDPOINTS_API_KEY"] ?? "") {
+        self.apiKey = apiKey
+    }
+
+    private struct ChatRequestPayload: Encodable {
+        let model: String
         let messages: [ChatMessage]
+        let max_tokens: Int
+        let temperature: Double
+        let top_p: Double
     }
 
     private struct ChatMessage: Codable {
@@ -77,33 +249,32 @@ struct ClaudeClient {
         let content: String
     }
 
-    private struct MessagesResponse: Decodable {
-        struct ContentBlock: Decodable {
-            let type: String
-            let text: String?
+    private struct ChatCompletionResponse: Decodable {
+        struct Choice: Decodable {
+            let message: ChatMessage
         }
-        let content: [ContentBlock]
+        let choices: [Choice]
     }
 
-    func ask(_ prompt: String, systemPrompt: String = "You are Eden AI, a calm, concise, helpful home assistant.") async throws -> String {
-        guard let url = URL(string: "https://api.anthropic.com/v1/messages") else {
-            throw URLError(.badURL)
+    func ask(_ prompt: String, systemPrompt: String) async throws -> String {
+        guard !apiKey.isEmpty, let url = URL(string: "\(baseURL)/chat/completions") else {
+            throw URLError(.userAuthenticationRequired)
         }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "content-type")
-        request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
-        request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-        if let workspaceId, !workspaceId.isEmpty {
-            request.setValue(workspaceId, forHTTPHeaderField: "anthropic-workspace-id")
-        }
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
-        let body = MessagePayload(
+        let body = ChatRequestPayload(
             model: model,
+            messages: [
+                ChatMessage(role: "system", content: systemPrompt),
+                ChatMessage(role: "user", content: prompt)
+            ],
             max_tokens: 256,
-            system: systemPrompt,
-            messages: [ChatMessage(role: "user", content: prompt)]
+            temperature: 0.8,
+            top_p: 0.9
         )
         request.httpBody = try JSONEncoder().encode(body)
 
@@ -112,9 +283,22 @@ struct ClaudeClient {
             throw URLError(.badServerResponse)
         }
 
-        let decoded = try JSONDecoder().decode(MessagesResponse.self, for: data)
-        let reply = decoded.content.compactMap(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return reply.isEmpty ? "The device/item was unavailable, or doesn’t exist." : reply
+        let decoded = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
+        let cleaned = SpokenTextSanitizer.clean(decoded.choices.first?.message.content ?? "")
+        return cleaned.isEmpty ? "The device/item was unavailable, or doesn’t exist." : cleaned
+    }
+}
+
+enum ChatProviderFactory {
+    static func makeClient(for provider: LLMProviderKind) -> any ChatProvider {
+        switch provider {
+        case .groq:
+            return GroqClient()
+        case .cloudflareWorkersAI:
+            return CloudflareWorkersAIClient()
+        case .olala:
+            return OlalaClient()
+        }
     }
 }
 
@@ -125,11 +309,14 @@ final class EdenViewModel: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     @Published var sleepProgress: CGFloat = 0.0
     @Published var joltPhase: Int = 0
     @Published var speechEnabled: Bool = true
+    @Published var provider: LLMProviderKind {
+        didSet {
+            chatClient = ChatProviderFactory.makeClient(for: provider)
+        }
+    }
 
     private let soundManager = SoundManager()
-    private let claudeClient = ClaudeClient(
-        apiKey: ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] ?? "YOUR_CLAUDE_API_KEY"
-    )
+    private var chatClient: any ChatProvider
     private let speechSynthesizer = AVSpeechSynthesizer()
     private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -143,7 +330,11 @@ final class EdenViewModel: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     private var speechCompletion: (() -> Void)?
     private var isRestartingRecognition = false
 
-    override init() {
+    private let systemPrompt = "You are Eden AI, a calm, concise, helpful home assistant. Reply in plain spoken sentences without markdown or channel tags."
+
+    init(initialProvider: LLMProviderKind = .groq) {
+        self.provider = initialProvider
+        self.chatClient = ChatProviderFactory.makeClient(for: initialProvider)
         super.init()
         speechSynthesizer.delegate = self
         configureAudioSession()
@@ -409,304 +600,4 @@ final class EdenViewModel: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         if audioEngine.isRunning {
             audioEngine.stop()
         }
-        audioEngine.inputNode.removeTap(onBus: 0)
-    }
-
-    private func handleUnavailableOrError(message: String = "The device/item was unavailable, or doesn’t exist.") {
-        soundManager.play(.error)
-        withAnimation(.easeInOut(duration: 0.45)) {
-            self.emotion = .confused
-        }
-        self.speak(message) {
-            withAnimation(.easeInOut(duration: 0.7)) {
-                self.emotion = .idle
-            }
-            self.resetInactivityTimer(after: 5.0)
-        }
-    }
-
-    // MARK: Assistant Responses & Speech Synthesis
-    func processCommand(_ command: String) {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            soundManager.play(.confused)
-            withAnimation(.easeInOut(duration: 0.45)) {
-                self.emotion = .confused
-            }
-            return
-        }
-
-        inactivityTimer?.invalidate()
-
-        withAnimation(.easeInOut(duration: 0.5)) {
-            emotion = .thinking
-        }
-
-        Task { @MainActor [weak self] in
-            guard let self = self else { return }
-            do {
-                let reply = try await self.claudeClient.ask(trimmed)
-                self.soundManager.play(.actionComplete)
-                withAnimation(.easeInOut(duration: 0.45)) {
-                    self.emotion = .helpful
-                }
-                self.speak(reply) {
-                    withAnimation(.easeInOut(duration: 0.7)) {
-                        self.emotion = .idle
-                    }
-                    self.resetInactivityTimer(after: 5.0)
-                }
-            } catch {
-                self.handleUnavailableOrError()
-            }
-        }
-    }
-
-    func speak(_ text: String, completion: @escaping () -> Void) {
-        guard speechEnabled else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                completion()
-            }
-            return
-        }
-
-        stopAudioEngine()
-        configureAudioSession()
-
-        speechCompletion = completion
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.rate = 0.48
-        utterance.pitchMultiplier = 1.05
-        utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
-
-        if speechSynthesizer.isSpeaking {
-            speechSynthesizer.stopSpeaking(at: .immediate)
-        }
-        speechSynthesizer.speak(utterance)
-    }
-
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.speechCompletion?()
-            self.speechCompletion = nil
-            self.scheduleRecognitionRestart()
-        }
-    }
-
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.speechCompletion?()
-            self.speechCompletion = nil
-            self.scheduleRecognitionRestart()
-        }
-    }
-}
-
-// MARK: - Main Full-Screen Pitch-Black Display
-struct EdenHomeView: View {
-    @StateObject private var vm = EdenViewModel()
-    @State private var isBlinking = false
-    @State private var calmDrift: CGFloat = 0
-    @State private var sleepBreath = false
-    @State private var zzzRise = false
-
-    var body: some View {
-        ZStack {
-            Color.black
-                .ignoresSafeArea()
-
-            if vm.isSleeping {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 36) {
-                        Text("z")
-                            .font(.system(size: 28, weight: .medium, design: .rounded))
-                            .foregroundColor(.white.opacity(zzzRise ? 0.0 : 0.35))
-                            .offset(x: -8, y: zzzRise ? -48 : 0)
-
-                        Text("Z")
-                            .font(.system(size: 40, weight: .medium, design: .rounded))
-                            .foregroundColor(.white.opacity(zzzRise ? 0.0 : 0.45))
-                            .offset(x: 4, y: zzzRise ? -72 : -10)
-
-                        Text("z")
-                            .font(.system(size: 24, weight: .medium, design: .rounded))
-                            .foregroundColor(.white.opacity(zzzRise ? 0.0 : 0.3))
-                            .offset(x: 10, y: zzzRise ? -54 : -4)
-                    }
-                    .padding(.bottom, 120)
-                }
-                .onAppear {
-                    zzzRise = false
-                    withAnimation(.easeInOut(duration: 3.4).repeatForever(autoreverses: false)) {
-                        zzzRise = true
-                    }
-                }
-                .onDisappear {
-                    zzzRise = false
-                }
-            }
-
-            HStack(spacing: 84) {
-                EdenEyeView(
-                    emotion: vm.emotion,
-                    isBlinking: isBlinking,
-                    sleepProgress: vm.sleepProgress,
-                    sleepBreath: sleepBreath,
-                    isLeft: true
-                )
-                EdenEyeView(
-                    emotion: vm.emotion,
-                    isBlinking: isBlinking,
-                    sleepProgress: vm.sleepProgress,
-                    sleepBreath: sleepBreath,
-                    isLeft: false
-                )
-            }
-            .offset(
-                x: vm.emotion == .joltingAwake ? -4 : calmDrift * 4,
-                y: vm.emotion == .joltingAwake
-                    ? -22
-                    : (vm.isSleeping
-                        ? (sleepBreath ? 14 : 6)
-                        : (10.0 * vm.sleepProgress) + (calmDrift * (1.0 - vm.sleepProgress) * 3))
-            )
-            .scaleEffect(vm.emotion == .joltingAwake ? 1.14 : 1.0)
-            .onChange(of: vm.isSleeping) { sleeping in
-                if sleeping {
-                    withAnimation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true)) {
-                        sleepBreath = true
-                    }
-                } else {
-                    withAnimation(.easeOut(duration: 0.4)) {
-                        sleepBreath = false
-                    }
-                }
-            }
-            .onAppear {
-                startCalmAmbientMotion()
-            }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            vm.userInteracted()
-        }
-        .onLongPressGesture(minimumDuration: 0.8) {
-            vm.toggleSpeech()
-        }
-    }
-
-    private func startCalmAmbientMotion() {
-        withAnimation(.easeInOut(duration: 3.8).repeatForever(autoreverses: true)) {
-            calmDrift = 1.0
-        }
-
-        Timer.scheduledTimer(withTimeInterval: 4.5, repeats: true) { _ in
-            guard vm.emotion == .idle && !vm.isSleeping && vm.sleepProgress == 0 else { return }
-            withAnimation(.easeInOut(duration: 0.16)) {
-                isBlinking = true
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                withAnimation(.easeInOut(duration: 0.22)) {
-                    isBlinking = false
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Ring Eye Renderer
-struct EdenEyeView: View {
-    let emotion: EdenEmotion
-    let isBlinking: Bool
-    let sleepProgress: CGFloat
-    let sleepBreath: Bool
-    let isLeft: Bool
-
-    var body: some View {
-        ZStack {
-            switch emotion {
-            case .sleeping:
-                Path { path in
-                    path.addArc(
-                        center: CGPoint(x: 56, y: 52),
-                        radius: 44,
-                        startAngle: .degrees(12),
-                        endAngle: .degrees(168),
-                        clockwise: false
-                    )
-                }
-                .stroke(
-                    Color.white.opacity(sleepBreath ? 0.72 : 0.92),
-                    style: StrokeStyle(lineWidth: 14, lineCap: .round)
-                )
-                .frame(width: 112, height: 112)
-                .scaleEffect(y: sleepBreath ? 0.64 : 0.75)
-
-            case .fallingAsleep:
-                let clamped = max(0, min(1, sleepProgress))
-                let startDeg = 0.0 + (12.0 * clamped)
-                let endDeg = 360.0 - (192.0 * clamped)
-                let yScale = 1.0 - (0.25 * clamped)
-
-                Path { path in
-                    path.addArc(
-                        center: CGPoint(x: 56, y: 56),
-                        radius: 44,
-                        startAngle: .degrees(startDeg),
-                        endAngle: .degrees(endDeg),
-                        clockwise: false
-                    )
-                }
-                .stroke(
-                    Color.white,
-                    style: StrokeStyle(lineWidth: 15, lineCap: .round)
-                )
-                .frame(width: 112, height: 112)
-                .scaleEffect(y: yScale)
-
-            case .happy:
-                Path { path in
-                    path.addArc(
-                        center: CGPoint(x: 56, y: 74),
-                        radius: 44,
-                        startAngle: .degrees(192),
-                        endAngle: .degrees(348),
-                        clockwise: false
-                    )
-                }
-                .stroke(
-                    Color.white,
-                    style: StrokeStyle(lineWidth: 15, lineCap: .round)
-                )
-                .frame(width: 112, height: 112)
-
-            case .confused:
-                Circle()
-                    .stroke(Color.white, lineWidth: 16)
-                    .frame(width: 112, height: 112)
-                    .offset(y: isLeft ? -8 : 8)
-
-            default:
-                Circle()
-                    .stroke(Color.white, lineWidth: emotion == .joltingAwake ? 18 : 16)
-                    .frame(width: 112, height: 112)
-                    .scaleEffect(
-                        x: emotion == .joltingAwake ? 1.08 : 1.0,
-                        y: isBlinking ? 0.05 : (emotion == .joltingAwake ? 1.16 : 1.0)
-                    )
-
-                if emotion == .thinking || emotion == .listening {
-                    Circle()
-                        .fill(Color.white.opacity(emotion == .listening ? 0.22 : 0.35))
-                        .frame(width: 44, height: 44)
-                        .scaleEffect(isBlinking ? 0.85 : 1.08)
-                        .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true), value: isBlinking)
-                }
-            }
-        }
-        .frame(width: 120, height: 120)
-    }
-}
+        audioEngine.inputNode.removeTap(onBus
