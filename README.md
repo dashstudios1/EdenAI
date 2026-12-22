@@ -13,7 +13,7 @@ An iOS AI companion app that turns your iPhone or iPad into a mini interactive d
 * Microphone & Speech Recognition permissions enabled
 
 ## How to Build & Install (IPA)
-This repository uses **GitHub Actions** and **XcodeGen** to automatically compile an unsigned `.ipa` in the cloud:
+This repository uses **GitHub Actions** to automatically compile an unsigned `.ipa` in the cloud:
 
 1. Go to the **Actions** tab in this repository and select the latest green **Build Unsigned IPA** workflow run.
 2. Scroll down to **Artifacts** and download **`EdenAI-Unsigned-IPA`**.
